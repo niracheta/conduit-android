@@ -65,6 +65,7 @@ class HermesGatewayClient(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val requestCounter = AtomicInteger(1)
     private val socketGeneration = AtomicLong(0)
+    private val socketLock = Any()
     private val pendingRpc = ConcurrentHashMap<String, CompletableDeferred<JsonElement?>>()
 
     private val _connectionState = MutableStateFlow(GatewayConnectionState.Disconnected)
@@ -115,9 +116,13 @@ class HermesGatewayClient(
         activeConfig = null
         reconnectJob?.cancel()
         heartbeatJob?.cancel()
-        socketGeneration.incrementAndGet()
-        activeSocket?.close(1000, "User disconnected")
-        activeSocket = null
+        val socket = synchronized(socketLock) {
+            socketGeneration.incrementAndGet()
+            val current = activeSocket
+            activeSocket = null
+            current
+        }
+        socket?.close(1000, "User disconnected")
         failAllPending(IOException("Disconnected from Hermes"))
         _connectionState.value = GatewayConnectionState.Disconnected
     }
@@ -205,10 +210,14 @@ class HermesGatewayClient(
             }
 
             val request = authClient.buildWebSocketRequest(wsUrl)
-            val newGeneration = socketGeneration.incrementAndGet()
-            generation = newGeneration
-            val previous = activeSocket
-            activeSocket = authClient.httpClient.newWebSocket(request, listenerFor(newGeneration))
+            val newGeneration: Long
+            val previous: WebSocket?
+            synchronized(socketLock) {
+                newGeneration = socketGeneration.incrementAndGet()
+                generation = newGeneration
+                previous = activeSocket
+                activeSocket = authClient.httpClient.newWebSocket(request, listenerFor(newGeneration))
+            }
             previous?.cancel()
         } catch (t: Throwable) {
             if (generation == null || generation == socketGeneration.get()) {
@@ -279,12 +288,12 @@ class HermesGatewayClient(
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             if (generation != socketGeneration.get()) return
-            handleSocketDrop()
+            handleSocketDrop(generation)
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             if (generation != socketGeneration.get()) return
-            handleSocketDrop()
+            handleSocketDrop(generation)
         }
     }
 
@@ -333,9 +342,12 @@ class HermesGatewayClient(
         }
     }
 
-    private fun handleSocketDrop() {
+    private fun handleSocketDrop(generation: Long) {
+        synchronized(socketLock) {
+            if (generation != socketGeneration.get()) return
+            activeSocket = null
+        }
         heartbeatJob?.cancel()
-        activeSocket = null
         failAllPending(IOException("Connection to Hermes lost"))
 
         val openDuration = System.currentTimeMillis() - openedAtMillis

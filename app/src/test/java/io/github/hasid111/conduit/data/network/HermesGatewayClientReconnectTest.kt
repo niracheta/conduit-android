@@ -45,7 +45,7 @@ class HermesGatewayClientReconnectTest {
     @Before
     fun setUp() {
         server = MockWebServer()
-        repeat(20) { server.enqueue(MockResponse().withWebSocketUpgrade(serverListener)) }
+        repeat(60) { server.enqueue(MockResponse().withWebSocketUpgrade(serverListener)) }
         server.start()
     }
 
@@ -91,6 +91,27 @@ class HermesGatewayClientReconnectTest {
             assertEquals("client should dial exactly twice, no extra reconnect", 2, server.requestCount)
         } finally {
             client.disconnect()
+        }
+    }
+
+    @Test
+    fun overlappingConnectsAtLaunchSettleOnOneLiveSocket() {
+        // Activity and listener service both dial at launch, with no wait between.
+        repeat(10) { attempt ->
+            val client = HermesGatewayClient(HermesAuthClient())
+            try {
+                client.connect(config())
+                client.connect(config())
+                check(waitUntil(5_000) { client.connectionState.value == GatewayConnectionState.Connected }) {
+                    "attempt $attempt: never reached Connected"
+                }
+                Thread.sleep(1_500)
+                assertEquals("attempt $attempt", GatewayConnectionState.Connected, client.connectionState.value)
+                assertEquals("attempt $attempt: open sockets", 1, openOnServer.get())
+            } finally {
+                client.disconnect()
+                waitUntil(2_000) { openOnServer.get() == 0 }
+            }
         }
     }
 
