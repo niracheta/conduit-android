@@ -28,6 +28,7 @@ import okhttp3.WebSocketListener
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.random.Random
@@ -63,6 +64,7 @@ class HermesGatewayClient(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val requestCounter = AtomicInteger(1)
+    private val socketGeneration = AtomicLong(0)
     private val pendingRpc = ConcurrentHashMap<String, CompletableDeferred<JsonElement?>>()
 
     private val _connectionState = MutableStateFlow(GatewayConnectionState.Disconnected)
@@ -113,6 +115,7 @@ class HermesGatewayClient(
         activeConfig = null
         reconnectJob?.cancel()
         heartbeatJob?.cancel()
+        socketGeneration.incrementAndGet()
         activeSocket?.close(1000, "User disconnected")
         activeSocket = null
         failAllPending(IOException("Disconnected from Hermes"))
@@ -177,6 +180,7 @@ class HermesGatewayClient(
             GatewayConnectionState.Connecting
         }
 
+        var generation: Long? = null
         try {
             val wsUrl = when (config.authMode) {
                 HermesAuthMode.Open -> {
@@ -201,21 +205,31 @@ class HermesGatewayClient(
             }
 
             val request = authClient.buildWebSocketRequest(wsUrl)
-            activeSocket?.cancel()
-            activeSocket = authClient.httpClient.newWebSocket(request, listener)
+            val newGeneration = socketGeneration.incrementAndGet()
+            generation = newGeneration
+            val previous = activeSocket
+            activeSocket = authClient.httpClient.newWebSocket(request, listenerFor(newGeneration))
+            previous?.cancel()
         } catch (t: Throwable) {
-            scheduleReconnect()
+            if (generation == null || generation == socketGeneration.get()) {
+                scheduleReconnect()
+            }
         }
     }
 
-    private val listener = object : WebSocketListener() {
+    private fun listenerFor(generation: Long): WebSocketListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (generation != socketGeneration.get()) {
+                webSocket.close(1000, "superseded")
+                return
+            }
             openedAtMillis = System.currentTimeMillis()
             lastInboundAtMillis = openedAtMillis
             _connectionState.value = GatewayConnectionState.Connected
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (generation != socketGeneration.get()) return
             lastInboundAtMillis = System.currentTimeMillis()
             val frame = runCatching {
                 ConduitJson.decodeFromString<JsonRpcFrame>(text)
@@ -264,10 +278,12 @@ class HermesGatewayClient(
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (generation != socketGeneration.get()) return
             handleSocketDrop()
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (generation != socketGeneration.get()) return
             handleSocketDrop()
         }
     }
