@@ -38,6 +38,7 @@ import io.github.hasid111.conduit.data.network.SearchResultDto
 import io.github.hasid111.conduit.data.network.SearchResultsResponse
 import io.github.hasid111.conduit.data.network.SessionsListResponse
 import io.github.hasid111.conduit.data.network.WaitingListResponse
+import io.github.hasid111.conduit.service.ActiveChatTracker
 import io.github.hasid111.conduit.ui.theme.ConduitAccentPreset
 import io.github.hasid111.conduit.ui.theme.ThemeMode
 import kotlinx.coroutines.CoroutineScope
@@ -73,6 +74,21 @@ import java.util.concurrent.ConcurrentHashMap
 import android.util.Base64
 import android.util.LruCache
 
+/**
+ * Which previously opened chats to resume after the gateway socket is replaced: the ones still on screen, plus
+ * the one with a turn in flight (so its reply and completion are not lost). Order is stable; the running
+ * session goes last so its streaming state wins.
+ */
+internal fun sessionsToReattach(
+    opened: Set<String>,
+    visible: Set<String>,
+    runningSessionId: String?,
+): List<String> {
+    val picked = opened.filter { it in visible && it != runningSessionId }.sorted().toMutableList()
+    if (runningSessionId != null && runningSessionId in opened) picked += runningSessionId
+    return picked
+}
+
 data class StreamingTurnState(
     val sessionId: String,
     val isRunning: Boolean = false,
@@ -98,6 +114,11 @@ class ConduitRepository(
     // Maps stored DB session IDs <-> live gateway session IDs returned by session.create / session.resume
     private val storedToLiveId = ConcurrentHashMap<String, String>()
     private val liveToStoredId = ConcurrentHashMap<String, String>()
+
+    // Stored session id -> profile ("" = default) for every chat opened via openSession. The gateway routes a
+    // session's events only to the socket that resumed it, so after a reconnect any chat still on screen (or
+    // mid-turn) must be resumed again or its stream silently stops.
+    private val openedSessionProfiles = ConcurrentHashMap<String, String>()
 
     // LRU cache for decoded host images loaded via /api/fs/read-data-url (16 MB budget)
     private val imageCache = object : LruCache<String, ByteArray>(16 * 1024 * 1024) {
@@ -806,6 +827,7 @@ class ConduitRepository(
             put("source", "desktop")
             if (!profile.isNullOrBlank()) put("profile", profile)
         }
+        openedSessionProfiles[sessionId] = profile.orEmpty()
         val result = runCatching {
             gatewayClient.rpc("session.resume", params)
         }.getOrNull() as? JsonObject ?: return@withContext
@@ -1661,6 +1683,21 @@ class ConduitRepository(
         return liveId
     }
 
+    private fun reattachOpenSessions() {
+        val targets = sessionsToReattach(
+            opened = openedSessionProfiles.keys.toSet(),
+            visible = ActiveChatTracker.openSessionIds,
+            runningSessionId = _streamingTurn.value?.takeIf { it.isRunning }?.sessionId,
+        )
+        if (targets.isEmpty()) return
+        scope.launch {
+            for (sid in targets) {
+                val profile = openedSessionProfiles[sid]?.takeIf { it.isNotEmpty() }
+                runCatching { openSession(sid, profile) }
+            }
+        }
+    }
+
     private fun registerSessionMapping(storedId: String, liveId: String) {
         storedToLiveId[storedId] = liveId
         liveToStoredId[liveId] = storedId
@@ -1674,6 +1711,7 @@ class ConduitRepository(
             "gateway.ready" -> {
                 storedToLiveId.clear()
                 liveToStoredId.clear()
+                reattachOpenSessions()
                 refreshSessions(archived = false)
                 refreshBots()
                 refreshGroups()
