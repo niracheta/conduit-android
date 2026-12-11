@@ -16,8 +16,8 @@ android {
         applicationId = "io.github.hasid111.conduit"
         minSdk = 31
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.3.0-socketfix2"
+        versionCode = 5
+        versionName = "0.3.0-fgsfix"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

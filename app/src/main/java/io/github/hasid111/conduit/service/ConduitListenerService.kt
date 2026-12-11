@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import io.github.hasid111.conduit.ConduitApplication
@@ -108,17 +109,35 @@ class ConduitListenerService : Service() {
         }
 
         val notification = buildStatusNotification("Listening to your Hermes host")
-        ServiceCompat.startForeground(
-            this,
-            STATUS_NOTIFICATION_ID,
-            notification,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            } else {
-                0
-            },
-        )
+        try {
+            // remoteMessaging has no daily runtime cap; dataSync is limited to 6h/24h on
+            // Android 15+, after which a START_STICKY restart crashed in startForeground.
+            ServiceCompat.startForeground(
+                this,
+                STATUS_NOTIFICATION_ID,
+                notification,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                } else {
+                    0
+                },
+            )
+        } catch (e: Exception) {
+            // ForegroundServiceStartNotAllowedException / SecurityException: the OS refused
+            // the foreground start. Stop cleanly instead of crashing; opening the app restarts it.
+            Log.w(TAG, "startForeground refused; stopping listener", e)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         return START_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+: called when a time-limited FGS type runs out. Stop promptly so the
+        // system doesn't throw ForegroundServiceDidNotStopInTimeException.
+        Log.w(TAG, "foreground service timeout (type=$fgsType); stopping listener")
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
     }
 
     override fun onDestroy() {
@@ -314,6 +333,7 @@ class ConduitListenerService : Service() {
     }
 
     companion object {
+        private const val TAG = "ConduitListener"
         private const val STATUS_NOTIFICATION_ID = 1001
         private const val ACTION_STOP = "io.github.hasid111.conduit.STOP_LISTENER"
 
